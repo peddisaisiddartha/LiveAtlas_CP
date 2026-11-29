@@ -1133,8 +1133,8 @@ const VideoRoom = () => {
 
       if (peerConnection.current) {
         peerConnection.current.close();
+        peerConnection.current = null;
       }
-
       disposeVR();
       document.removeEventListener("visibilitychange", handleVisibility);
     };
@@ -1594,15 +1594,15 @@ const VideoRoom = () => {
         }
       }
 
-      if (state === "disconnected" || state === "failed") {
+      if (state === "failed") {
         setConnectionQuality("poor");
-        console.warn("WebRTC connection unstable:", state);
+        console.warn(
+          "[ICE RECOVERY] ICE failed; scheduling single recovery restart in 5s",
+        );
 
         if (iceRestartTimerRef.current) {
           return;
         }
-
-        console.warn("Waiting before ICE restart...");
 
         iceRestartTimerRef.current = setTimeout(async () => {
           iceRestartTimerRef.current = null;
@@ -1610,50 +1610,46 @@ const VideoRoom = () => {
           const currentPc = peerConnection.current;
 
           if (
-            currentPc &&
-            (currentPc.iceConnectionState === "disconnected" ||
-              currentPc.iceConnectionState === "failed") &&
-            currentPc.restartIce &&
-            ws.current &&
-            ws.current.readyState === WebSocket.OPEN
+            !currentPc ||
+            currentPc.iceConnectionState !== "failed" ||
+            !currentPc.restartIce ||
+            !ws.current ||
+            ws.current.readyState !== WebSocket.OPEN ||
+            currentPc.signalingState !== "stable"
           ) {
-            console.log("Restarting ICE...");
-
-            try {
-              currentPc.restartIce();
-
-              if (currentPc.signalingState !== "stable") {
-                console.warn(
-                  "ICE restart prepared, waiting for stable signaling state.",
-                );
-                return;
-              }
-
-              const restartOffer = await currentPc.createOffer({
-                iceRestart: true,
-                offerToReceiveAudio: true,
-                offerToReceiveVideo: true,
-              });
-
-              await currentPc.setLocalDescription(restartOffer);
-
-              ws.current.send(
-                JSON.stringify({
-                  type: "offer",
-                  offer: restartOffer,
-                }),
-              );
-
-              console.log("ICE restart offer sent.");
-            } catch (error) {
-              console.error("ICE restart failed:", error);
-            }
-          } else {
-            console.log(
-              "ICE restart skipped - connection or signaling not ready",
-            );
+            return;
           }
-        }, 3000);
+
+          console.log("[ICE RECOVERY] Single restart attempt for failed state");
+
+          try {
+            currentPc.restartIce();
+
+            const restartOffer = await currentPc.createOffer({
+              iceRestart: true,
+              offerToReceiveAudio: true,
+              offerToReceiveVideo: true,
+            });
+
+            await currentPc.setLocalDescription(restartOffer);
+
+            ws.current.send(
+              JSON.stringify({
+                type: "offer",
+                offer: restartOffer,
+              }),
+            );
+
+            console.log("[ICE RECOVERY] Restart offer sent for failed state");
+          } catch (error) {
+            console.error("[ICE RECOVERY] Restart failed:", error);
+          }
+        }, 5000);
+      } else if (state === "disconnected") {
+        setConnectionQuality("poor");
+        console.warn(
+          "[ICE RECOVERY] Disconnected; relying on native ICE recovery",
+        );
       }
 
       if (state === "closed") {
@@ -1785,6 +1781,8 @@ const VideoRoom = () => {
         jitterMs >= 200;
 
       console.log("[NETWORK QUALITY]", {
+        t: new Date().toISOString(),
+
         rttMs: Math.round(rttMs),
         jitterMs: Math.round(jitterMs),
         packetLoss: telemetry?.packetLoss ?? 0,
@@ -1799,25 +1797,24 @@ const VideoRoom = () => {
         receivedResolution:
           `${telemetry?.receivedWidth || 0}x${telemetry?.receivedHeight || 0}`,
         encodedFps: telemetry?.encoding?.fps || 0,
-
         targetBitrateKbps: Math.round(
           Number(telemetry?.encoding?.targetBitrate || 0) / 1000
         ),
-
         qualityLimitation:
           telemetry?.encoding?.qualityLimitation || "none",
-
+        qualityLimitationDurations:
+          telemetry?.encoding?.qualityLimitationDurations || null,
         encoderImplementation:
           telemetry?.encoding?.encoderImplementation || "unknown",
 
-        encodedWidth:
-          telemetry?.encoding?.width || 0,
+        jitterBufferMs: Math.round(
+          (telemetry?.reception?.averageJitterBufferDelay || 0) * 1000
+        ),
+        packetsLostCumulative: telemetry?.reception?.packetsLost || 0,
+        freezeCount: telemetry?.reception?.freezeCount || 0,
+        framesReceived: telemetry?.reception?.framesReceived || 0,
+        framesDecoded: telemetry?.reception?.framesDecoded || 0,
 
-        encodedHeight:
-          telemetry?.encoding?.height || 0,
-
-        receivedFps: telemetry?.reception?.fps || 0,
-        framesDropped: telemetry?.reception?.framesDropped || 0,
         iceState: peerConnection.current?.iceConnectionState,
         localCandidate:
           telemetry?.transmission?.localCandidateType || "unknown",
@@ -1833,74 +1830,11 @@ const VideoRoom = () => {
       ) {
         if (!badNetworkSinceRef.current) {
           badNetworkSinceRef.current = Date.now();
-
           console.warn(
-            "[ICE RECOVERY] Severe network degradation detected",
-            {
-              rttMs: Math.round(rttMs),
-              jitterMs: Math.round(jitterMs),
-            },
+            "[ICE RECOVERY] Connection degraded; relying on native ICE recovery",
           );
-        }
-
-        const badNetworkDuration =
-          Date.now() - badNetworkSinceRef.current;
-
-        const restartCooldown =
-          Date.now() - lastAutomaticIceRestartRef.current;
-
-        if (
-          badNetworkDuration >= 5000 &&
-          restartCooldown >= 30000 &&
-          !iceRestartTimerRef.current &&
-          ws.current?.readyState === WebSocket.OPEN &&
-          pc.signalingState === "stable"
-        ) {
-          lastAutomaticIceRestartRef.current = Date.now();
-
-          console.warn(
-            "[ICE RECOVERY] Sustained severe network degradation. Restarting ICE.",
-            {
-              rttMs: Math.round(rttMs),
-              jitterMs: Math.round(jitterMs),
-            },
-          );
-
-          try {
-            pc.restartIce();
-
-            const restartOffer = await pc.createOffer({
-              iceRestart: true,
-              offerToReceiveAudio: true,
-              offerToReceiveVideo: true,
-            });
-
-            await pc.setLocalDescription(restartOffer);
-
-            ws.current.send(
-              JSON.stringify({
-                type: "offer",
-                offer: restartOffer,
-              }),
-            );
-
-            console.log(
-              "[ICE RECOVERY] Automatic ICE restart offer sent.",
-            );
-          } catch (error) {
-            console.error(
-              "[ICE RECOVERY] Automatic ICE restart failed:",
-              error,
-            );
-          }
         }
       } else {
-        if (badNetworkSinceRef.current) {
-          console.log(
-            "[ICE RECOVERY] Network recovered before ICE restart.",
-          );
-        }
-
         badNetworkSinceRef.current = null;
       }
     }, 1000);
