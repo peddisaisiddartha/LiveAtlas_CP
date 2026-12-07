@@ -598,6 +598,12 @@ export class AdaptiveController {
 
         this.profileChanged = false;
 
+        const shouldApplyProfile = ![
+            "CONNECTION_NOT_READY",
+            "OBSERVING",
+            "BROWSER_CONSERVATIVE"
+        ].includes(state);
+
         return {
             timestamp: sample.timestamp,
             state,
@@ -607,10 +613,12 @@ export class AdaptiveController {
             network,
             browser,
             recommendation: {
-                encoderAction: "NO_PARAMETER_CHANGE",
+                encoderAction: shouldApplyProfile
+                    ? "APPLY_PROFILE_IF_CHANGED"
+                    : "NO_PARAMETER_CHANGE",
                 networkAction: "NO_ACTION",
                 browserAction: "ALLOW_NATIVE_ADAPTATION",
-                applyProfile: false
+                applyProfile: shouldApplyProfile
             }
         };
     }

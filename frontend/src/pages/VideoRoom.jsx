@@ -553,6 +553,7 @@ const VideoRoom = () => {
 
         try {
           await sender.setParameters(parameters);
+          networkEngineRef.current?.recordExternalProfile("HIGH");
         } catch (error) {
           console.warn(
             "[360 Recovery] Could not restore sender limits:",
@@ -904,6 +905,7 @@ const VideoRoom = () => {
 
           try {
             await sender.setParameters(parameters);
+            networkEngineRef.current?.recordExternalProfile("HIGH");
           } catch (error) {
             console.warn(
               "[360 Switch] Could not restore normal encoder settings:",
@@ -1676,6 +1678,9 @@ const VideoRoom = () => {
     networkEngineRef.current = new NetworkEngine(peerConnection.current, {
       applyStartupEncoderPreference: true,
       engineVersion: "BROWSER_COOPERATIVE_PRESENTATION",
+      allowAdaptiveEncoding: () =>
+        !isActivating360Ref.current &&
+        !active360CaptureStreamRef.current,
       encoder: {
         maxBitrate: 3800000,
         maxFramerate: 30,

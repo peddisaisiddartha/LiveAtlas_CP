@@ -5,14 +5,15 @@
  *
  * This module does NOT fight the browser.
  *
- * It applies a single startup HD preference to the video sender,
- * then lets WebRTC's native congestion control do its job.
+ * It applies a startup HD preference and guarded profile changes
+ * requested by NetworkEngine. WebRTC remains responsible for
+ * real-time congestion control between profile changes.
  *
  * It never:
  * - restarts ICE
  * - creates RTCPeerConnection
  * - replaces tracks
- * - runs adaptation loops
+ * - runs its own adaptation loop
  * - forces repeated profile switching
  */
 
@@ -142,6 +143,13 @@ export class EncoderController {
             return this.lastResult;
         }
 
+        const trackSettings = this.getTrackSettings(sender.track);
+        const sourceWidth = Number(trackSettings.width || 0);
+        const scaleResolutionDownBy =
+            sourceWidth > profile.width
+                ? sourceWidth / profile.width
+                : 1;
+
         try {
             const params = sender.getParameters();
 
@@ -152,15 +160,14 @@ export class EncoderController {
                 active: true,
                 maxBitrate: profile.bitrate,
                 maxFramerate: profile.fps,
-                scaleResolutionDownBy:
-                    profile.width >= 1280
-                        ? 1
-                        : profile.width >= 960
-                            ? 1.333333
-                            : 2,
+                scaleResolutionDownBy,
                 priority: "high",
                 networkPriority: "high"
             };
+
+            // Startup may have set a minimum above a LOW/MEDIUM profile's
+            // target. Adaptive profiles must not inherit that constraint.
+            delete params.encodings[0].minBitrate;
 
             params.degradationPreference = "maintain-resolution";
 

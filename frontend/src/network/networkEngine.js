@@ -7,6 +7,12 @@ import sessionPreparationManager from "./sessionPreparationManager";
 import connectionGuardian from "./connectionGuardian";
 import resourceMonitor from "./resourceMonitor";
 
+const PROFILE_RANK = Object.freeze({
+    LOW: 0,
+    MEDIUM: 1,
+    HIGH: 2
+});
+
 export class NetworkEngine {
     constructor(peerConnection, options = {}) {
         this.peerConnection = peerConnection;
@@ -15,6 +21,12 @@ export class NetworkEngine {
             telemetryIntervalMs: options.telemetryIntervalMs || 1000,
             applyStartupEncoderPreference:
                 options.applyStartupEncoderPreference ?? true,
+            adaptiveProfileSettleMs: options.adaptiveProfileSettleMs ?? 4000,
+            adaptiveProfileCooldownMs: options.adaptiveProfileCooldownMs ?? 15000,
+            allowAdaptiveEncoding:
+                typeof options.allowAdaptiveEncoding === "function"
+                    ? options.allowAdaptiveEncoding
+                    : () => true,
             engineVersion: options.engineVersion || "BROWSER_COOPERATIVE_PRESENTATION"
         };
 
@@ -32,6 +44,11 @@ export class NetworkEngine {
         this.interval = null;
 
         this.currentProfile = "HIGH";
+        this.appliedProfileName = null;
+        this.pendingProfileName = null;
+        this.pendingProfileSince = 0;
+        this.lastProfileAttemptAt = 0;
+        this.adaptiveEncodingNeedsSync = false;
         this.tickInProgress = false;
         this.lastStats = null;
         this.lastDiagnostics = null;
@@ -59,6 +76,11 @@ export class NetworkEngine {
                 await this.encoderController.applyStartupPreference(
                     this.peerConnection
                 );
+
+            if (this.lastEncoderResult?.applied) {
+                this.appliedProfileName = this.currentProfile;
+                this.lastProfileAttemptAt = Date.now();
+            }
         }
 
         this.interval = setInterval(() => {
@@ -114,8 +136,11 @@ export class NetworkEngine {
             const adaptiveDecision =
                 this.adaptiveController.update(this.lastStats);
 
-            this.currentProfile =
-                adaptiveDecision?.profile?.name || this.currentProfile;
+            try {
+                await this.applyAdaptiveProfile(adaptiveDecision);
+            } catch (error) {
+                console.warn("[NetworkEngine] Adaptive profile update failed:", error);
+            }
 
             this.lastDiagnostics = {
                 timestamp: Date.now(),
@@ -133,6 +158,126 @@ export class NetworkEngine {
         } finally {
             this.tickInProgress = false;
         }
+    }
+
+    async applyAdaptiveProfile(decision) {
+        const profile = decision?.profile;
+
+        if (!this.options.allowAdaptiveEncoding()) {
+            this.adaptiveEncodingNeedsSync = true;
+            this.clearPendingProfile();
+            return;
+        }
+
+        if (this.adaptiveEncodingNeedsSync) {
+            // A 360° source may have applied its own sender parameters.
+            // Reconcile once when normal-camera adaptation becomes available.
+            this.adaptiveEncodingNeedsSync = false;
+            this.appliedProfileName = null;
+        }
+
+        if (
+            !decision?.recommendation?.applyProfile ||
+            !profile?.name ||
+            PROFILE_RANK[profile.name] === undefined
+        ) {
+            this.clearPendingProfile();
+            return;
+        }
+
+        const connectionState = this.peerConnection?.connectionState;
+        const iceState = this.peerConnection?.iceConnectionState;
+        const connected =
+            connectionState === "connected" ||
+            iceState === "connected" ||
+            iceState === "completed";
+
+        const framesEncoded = Number(
+            this.lastStats?.encoding?.framesEncoded ||
+            this.lastStats?.framesEncoded ||
+            0
+        );
+
+        if (!connected || framesEncoded <= 0) {
+            this.clearPendingProfile();
+            return;
+        }
+
+        const currentName = this.appliedProfileName;
+
+        if (currentName === profile.name) {
+            this.clearPendingProfile();
+            return;
+        }
+
+        const isUpgrade =
+            currentName &&
+            PROFILE_RANK[profile.name] > PROFILE_RANK[currentName];
+
+        // Never probe upwards while transport or device resources are constrained.
+        if (
+            isUpgrade &&
+            (
+                !decision.network?.stable ||
+                decision.browser?.cpuLimited ||
+                decision.browser?.bandwidthLimited
+            )
+        ) {
+            this.clearPendingProfile();
+            return;
+        }
+
+        const now = Date.now();
+
+        if (this.pendingProfileName !== profile.name) {
+            this.pendingProfileName = profile.name;
+            this.pendingProfileSince = now;
+            return;
+        }
+
+        if (
+            now - this.pendingProfileSince <
+                this.options.adaptiveProfileSettleMs ||
+            (
+                this.lastProfileAttemptAt &&
+                now - this.lastProfileAttemptAt <
+                    this.options.adaptiveProfileCooldownMs
+            )
+        ) {
+            return;
+        }
+
+        this.lastProfileAttemptAt = now;
+        this.lastEncoderResult = await this.encoderController.applyProfile(
+            this.peerConnection,
+            profile
+        );
+
+        if (this.lastEncoderResult?.applied) {
+            this.appliedProfileName = profile.name;
+            this.currentProfile = profile.name;
+        }
+
+        this.clearPendingProfile();
+    }
+
+    recordExternalProfile(profileName) {
+        if (PROFILE_RANK[profileName] === undefined) {
+            return;
+        }
+
+        // Camera restoration and camera switching apply normal-camera
+        // settings outside the adaptive loop. Keep ownership synchronized.
+        this.appliedProfileName = profileName;
+        this.currentProfile = profileName;
+        this.lastProfileAttemptAt = Date.now();
+        this.adaptiveEncodingNeedsSync = false;
+        this.clearPendingProfile();
+    }
+
+    clearPendingProfile() {
+        this.pendingProfileName = null;
+        this.pendingProfileSince = 0;
     }
 
     enrichStats(stats) {
@@ -270,11 +415,14 @@ export class NetworkEngine {
     }
 
     getCurrentProfile() {
-        return this.adaptiveController.getCurrentProfile();
+        return (
+            this.adaptiveController.profiles[this.currentProfile] ||
+            this.adaptiveController.getCurrentProfile()
+        );
     }
 
     getCurrentProfileName() {
-        return this.adaptiveController.getCurrentProfileName();
+        return this.currentProfile;
     }
 
     getLastStats() {
@@ -324,6 +472,10 @@ export class NetworkEngine {
         this.lastStats = null;
         this.lastDiagnostics = null;
         this.lastEncoderResult = null;
+        this.appliedProfileName = null;
+        this.lastProfileAttemptAt = 0;
+        this.adaptiveEncodingNeedsSync = false;
+        this.clearPendingProfile();
     }
 }
 
